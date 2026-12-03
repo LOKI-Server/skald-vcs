@@ -38,8 +38,15 @@ cargo rustc -p skald-vcs-ffi --release -- --print native-static-libs
 | skald_restore | Handle, revision, and root-relative file path. |
 | skald_diff | Handle, optional from and to refs, staged flag, output JSON array with path, change, and optional unified patch. |
 | skald_tags, skald_remotes | Handle, output JSON map of tag names to revision IDs or remote names to URLs. |
+| skald_secrets | Handle, output JSON array with path, state, and size for each protected path. |
+| skald_secret_protect | Handle, root-relative path, optional token, remove flag, output the resulting JSON array. Use 0 to protect and 1 to stop protecting. |
+| skald_secret_forget | Handle, root-relative path, optional token. |
+| skald_secret_sync | Handle, remote name, optional token, output the resulting JSON array. |
+| skald_secret_resolve | Handle, root-relative path, optional token, keep-local flag. Use 1 to publish the working file and 0 to take the repository's. |
 | skald_tag | Handle, name, optional source ref, and delete flag. |
 | skald_verify | Handle. |
+
+A secret state is synced, modified, new, missing, conflict, blocked, or unavailable. skald_status also reports a secrets object mapping each protected path to its state. See the [secrets reference](secrets.md).
 
 The ABI version changes for breaking changes. Releases within an ABI version keep exported signatures, status codes, ownership rules, and existing JSON fields. Consumers should accept new JSON fields. The on-disk format and network protocol each have their own version.
 

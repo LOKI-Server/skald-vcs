@@ -186,7 +186,13 @@ impl Repository {
                 // Include ignored files in the safety check so shrinking a selection
                 // cannot silently hide untracked work.
                 for path in self
-                    .scan(&old, &[".".into()], state.sparse.as_ref(), false)?
+                    .scan(
+                        &old,
+                        &[".".into()],
+                        state.sparse.as_ref(),
+                        &state.secret_rules()?,
+                        false,
+                    )?
                     .keys()
                 {
                     ensure!(

@@ -30,6 +30,12 @@ Pass --help to skald or any subcommand for its exact flags. Commands discover th
 | lock PATH [--remote NAME] [--seconds SECONDS] | Request or renew a lock. |
 | unlock PATH [--remote NAME] | Release your lock. |
 | config --min BYTES --average BYTES --max BYTES [--compression LEVEL] | Set chunk sizes and Zstandard level for subsequently staged files. |
+| secrets list | List protected paths with their state and size. |
+| secrets protect PATH... | Protect files or folders and publish the change. |
+| secrets unprotect PATH... | Stop protecting files or folders. Forget their contents first. |
+| secrets forget PATH | Delete one secret from the repository and this working copy. |
+| secrets sync [REMOTE] | Synchronize secrets without changing references. |
+| secrets resolve PATH --keep-local \| --keep-remote | Settle a conflicting secret. |
 | verify | Verify object hashes, manifest sizes, and availability of referenced objects. |
 | gc [--grace-hours HOURS] | Collect unreachable local objects, including revisions whose last refs were deleted. Defaults to 24 hours. |
 
@@ -66,6 +72,31 @@ Use `workspace list` to see saved rules and `workspace files [REVISION]` to see 
 The selection follows branch switches. Removing paths from the workspace preserves their entries in commits and refuses to discard staged edits, working changes, or untracked files. `add .` stages only included paths. Current selected files are available offline. Historical content may require access to `origin`. The CLI downloads missing chunks during workspace expansion, checkout, restore, or merge using `SKALD_TOKEN`. Fetch updates the local metadata. A merge may fetch excluded files if both sides changed them, and an excluded conflict is added to the selection so it can be resolved. Historical diff lists changed paths even if uncached text is unavailable for a patch.
 
 Removing a path leaves its chunks cached. Run `workspace prune` to reclaim chunks still reachable at `origin`, while retaining selected content, shared chunks, and chunks needed by unpushed revisions. A sparse workspace uses its original `origin` to recover missing chunks. Checkout and workspace changes verify the content they materialize. `verify` checks selected file content, local metadata, and cached objects while allowing uncached historical chunks.
+
+## Repository secrets
+
+Credentials and other protected files are stored outside the commit graph and
+synchronize during clone, fetch, pull, and push for accounts the host grants
+secret access. A root `.skaldsecrets` file names them, one root-relative path per
+line, and protects each path and everything beneath it.
+
+~~~sh
+skald secrets protect .env Config/Secrets
+skald secrets list
+skald push
+skald secrets resolve .env --keep-remote
+skald secrets forget .env
+~~~
+
+Protected paths never appear as staged, unstaged, untracked, or conflicted
+files, so `skald add .` never stages one and switching branches leaves them in
+place. `skald status` lists a protected path only when it is not synchronized.
+Secrets are never merged: a secret changed both here and in the repository is
+reported, nothing is replaced, and `skald secrets resolve` settles it. A missing
+working file is reported rather than published as a deletion, and the next
+synchronization writes it back. Protecting and
+unprotecting need `SKALD_TOKEN` because the protected paths live in the
+repository. See the [secrets reference](secrets.md).
 
 ## Working-tree and merge behavior
 

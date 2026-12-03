@@ -31,3 +31,37 @@ pub struct Lock {
     pub owner: String,
     pub expires: i64,
 }
+
+/// The header carrying the generation a secret writer last observed. A write
+/// with a stale value is refused instead of overwriting someone else's change.
+pub const EXPECTED: &str = "skald-expected";
+/// The value of that header for a secret that does not exist yet.
+pub const UNBORN: &str = "none";
+
+/// One secret as advertised to a reader with secret access. The sealed
+/// payload's storage name never leaves the server.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecretEntry {
+    pub size: u64,
+    pub generation: u64,
+    pub modified: i64,
+    pub author: String,
+}
+
+/// A repository's protected paths and the secrets stored for them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecretListing {
+    pub version: u32,
+    pub generation: u64,
+    pub rules: String,
+    pub rules_generation: u64,
+    pub secrets: BTreeMap<String, SecretEntry>,
+}
+
+/// A replacement set of protected paths.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRulesUpdate {
+    pub expected: u64,
+    pub rules: String,
+}

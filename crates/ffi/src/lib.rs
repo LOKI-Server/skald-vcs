@@ -454,3 +454,79 @@ pub unsafe extern "C" fn skald_remotes(
         Ok(SKALD_OK)
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skald_secrets(
+    handle: *const SkaldRepo,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    call(|| unsafe {
+        output(out_json)?;
+        put(out_json, serde_json::to_string(&repo(handle)?.secrets()?)?)?;
+        Ok(SKALD_OK)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skald_secret_protect(
+    handle: *const SkaldRepo,
+    path: *const c_char,
+    token: *const c_char,
+    remove: u8,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    call(|| unsafe {
+        output(out_json)?;
+        let files = repo(handle)?.protect(
+            &[string(path)?.to_owned()],
+            flag(remove)?,
+            optional(token)?.unwrap_or(""),
+        )?;
+        put(out_json, serde_json::to_string(&files)?)?;
+        Ok(SKALD_OK)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skald_secret_forget(
+    handle: *const SkaldRepo,
+    path: *const c_char,
+    token: *const c_char,
+) -> i32 {
+    call(|| unsafe {
+        repo(handle)?.forget_secret(string(path)?, optional(token)?.unwrap_or(""))?;
+        Ok(SKALD_OK)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skald_secret_sync(
+    handle: *const SkaldRepo,
+    remote: *const c_char,
+    token: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    call(|| unsafe {
+        output(out_json)?;
+        let files = repo(handle)?.sync_secrets(string(remote)?, optional(token)?.unwrap_or(""))?;
+        put(out_json, serde_json::to_string(&files)?)?;
+        Ok(SKALD_OK)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skald_secret_resolve(
+    handle: *const SkaldRepo,
+    path: *const c_char,
+    token: *const c_char,
+    keep_local: u8,
+) -> i32 {
+    call(|| unsafe {
+        repo(handle)?.resolve_secret(
+            string(path)?,
+            flag(keep_local)?,
+            optional(token)?.unwrap_or(""),
+        )?;
+        Ok(SKALD_OK)
+    })
+}

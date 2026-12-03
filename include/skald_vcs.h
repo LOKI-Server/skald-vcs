@@ -110,6 +110,26 @@ int32_t skald_tag(const struct SkaldRepo *handle,
 
 int32_t skald_remotes(const struct SkaldRepo *handle, char **out_json);
 
+int32_t skald_secrets(const struct SkaldRepo *handle, char **out_json);
+
+int32_t skald_secret_protect(const struct SkaldRepo *handle,
+                             const char *path,
+                             const char *token,
+                             uint8_t remove,
+                             char **out_json);
+
+int32_t skald_secret_forget(const struct SkaldRepo *handle, const char *path, const char *token);
+
+int32_t skald_secret_sync(const struct SkaldRepo *handle,
+                          const char *remote,
+                          const char *token,
+                          char **out_json);
+
+int32_t skald_secret_resolve(const struct SkaldRepo *handle,
+                             const char *path,
+                             const char *token,
+                             uint8_t keep_local);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

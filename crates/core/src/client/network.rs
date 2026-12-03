@@ -1,4 +1,4 @@
-use super::{Head, Merge, Repository, State, WorkspaceSelection, resolve};
+use super::{Direction, Head, Merge, Repository, State, WorkspaceSelection, resolve};
 use anyhow::{Context, Result, ensure};
 use reqwest::{
     Url,
@@ -6,8 +6,13 @@ use reqwest::{
 };
 use crate::{
     Id, Kind, MAX_GRAPH, MAX_OBJECT, Object, Settings, Store, VERSION,
-    protocol::{MAX_NEGOTIATION, MAX_REFS, Objects, Refs, Update},
+    protocol::{
+        EXPECTED, MAX_NEGOTIATION, MAX_REFS, Objects, Refs, SecretListing, SecretRulesUpdate,
+        UNBORN, Update,
+    },
     read_bounded, reference,
+    secrets::{MAX_SECRET, MAX_SECRETS, SECRETS_VERSION},
+    valid_path,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -45,6 +50,14 @@ impl Remote {
     }
 
     fn request(&self, request: RequestBuilder) -> Result<Response> {
+        self.tolerant(request, &[])?
+            .context("every refusal is fatal when no status is tolerated")
+    }
+
+    /// Send a request, returning None for a status the caller expects and
+    /// handles, such as a host that stores no secrets or an account without
+    /// secret access.
+    fn tolerant(&self, request: RequestBuilder, tolerated: &[u16]) -> Result<Option<Response>> {
         let request = if self.token.is_empty() {
             request
         } else {
@@ -52,13 +65,16 @@ impl Remote {
         };
         let response = request.send()?;
         let status = response.status();
+        if tolerated.contains(&status.as_u16()) {
+            return Ok(None);
+        }
         if !status.is_success() {
             match refusal(response) {
                 Some(reason) => anyhow::bail!("remote refused the request ({status}): {reason}"),
                 None => anyhow::bail!("remote returned {status}"),
             }
         }
-        Ok(response)
+        Ok(Some(response))
     }
 
     pub fn refs(&self) -> Result<Refs> {
@@ -189,12 +205,95 @@ impl Remote {
         Ok(result.lock)
     }
 
+    /// The repository's protected paths and stored secrets, or None when the
+    /// host stores none or this account has no secret access.
+    pub(super) fn secrets(&self) -> Result<Option<SecretListing>> {
+        let Some(response) = self.tolerant(self.http.get(self.url(&["secrets"])?), &[403, 404])?
+        else {
+            return Ok(None);
+        };
+        let listing: SecretListing =
+            serde_json::from_slice(&read_bounded(response, 4 * 1024 * 1024)?)?;
+        ensure!(
+            listing.version == SECRETS_VERSION,
+            "incompatible remote secret store"
+        );
+        ensure!(
+            listing.secrets.len() <= MAX_SECRETS,
+            "remote advertises too many secrets"
+        );
+        for path in listing.secrets.keys() {
+            valid_path(path)?;
+        }
+        Ok(Some(listing))
+    }
+
+    fn secret_url(&self, path: &str) -> Result<Url> {
+        valid_path(path)?;
+        self.url(&["secrets", "content", path])
+    }
+
+    pub(super) fn secret_read(&self, path: &str) -> Result<Vec<u8>> {
+        let response = self.request(self.http.get(self.secret_url(path)?))?;
+        read_bounded(response, MAX_SECRET)
+    }
+
+    /// Publish one secret. Returns false when the remote moved first, so the
+    /// caller reports a conflict instead of replacing someone else's change.
+    pub(super) fn secret_write(
+        &self,
+        path: &str,
+        expected: Option<u64>,
+        body: Vec<u8>,
+    ) -> Result<bool> {
+        ensure!(body.len() <= MAX_SECRET, "secret exceeds its size limit");
+        Ok(self
+            .tolerant(
+                self.http
+                    .put(self.secret_url(path)?)
+                    .header("content-type", "application/octet-stream")
+                    .header(EXPECTED, expectation(expected))
+                    .body(body),
+                &[409],
+            )?
+            .is_some())
+    }
+
+    pub(super) fn secret_remove(&self, path: &str, expected: u64) -> Result<bool> {
+        Ok(self
+            .tolerant(
+                self.http
+                    .delete(self.secret_url(path)?)
+                    .header(EXPECTED, expectation(Some(expected))),
+                &[409],
+            )?
+            .is_some())
+    }
+
+    pub(super) fn secret_rules(&self, expected: u64, rules: &str) -> Result<bool> {
+        Ok(self
+            .tolerant(
+                self.http
+                    .put(self.url(&["secrets", "rules"])?)
+                    .json(&SecretRulesUpdate {
+                        expected,
+                        rules: rules.to_owned(),
+                    }),
+                &[409],
+            )?
+            .is_some())
+    }
+
     pub fn update(&self, tags: bool, name: &str, change: &Update) -> Result<()> {
         reference(name)?;
         let kind = if tags { "tags" } else { "branches" };
         self.request(self.http.put(self.url(&["refs", kind, name])?).json(change))?;
         Ok(())
     }
+}
+
+fn expectation(generation: Option<u64>) -> String {
+    generation.map_or_else(|| UNBORN.to_owned(), |value| value.to_string())
 }
 
 /// The reason a server gave for refusing a request, from a JSON `error` field.
@@ -313,6 +412,11 @@ impl Repository {
             next.index = store.snapshot(next.tip())?;
             linked.transition(state, store, next.index.clone(), next, Some(&remote))
         })?;
+        linked.with_state(|state, _| {
+            linked
+                .secret_sync(state, &remote, Direction::Down)
+                .map(|_| ())
+        })?;
         fs::rename(temp.path(), destination)?;
         crate::sync_directory(parent)?;
         Self::open(destination)
@@ -351,6 +455,7 @@ impl Repository {
             let remote = configured(state, name, token)?;
             let refs = fetch(state, store, &remote, name)?;
             self.save(state)?;
+            self.secret_sync(state, &remote, Direction::Down)?;
             Ok(refs)
         })
     }
@@ -420,7 +525,9 @@ impl Repository {
             } else {
                 fetched.remove(&key);
             }
-            self.save(state)
+            self.save(state)?;
+            self.secret_sync(state, &remote, Direction::Both)
+                .map(|_| ())
         })
     }
 
@@ -435,6 +542,7 @@ impl Repository {
             let remote = configured(state, name, token)?;
             let refs = fetch(state, store, &remote, name)?;
             self.save(state)?;
+            self.secret_sync(state, &remote, Direction::Down)?;
             let branch = match branch {
                 Some(branch) => branch,
                 None => match &state.head {

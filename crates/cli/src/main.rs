@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use skald_vcs_core::client::{Merge, Remote, Repository, WorkspaceChange};
+use skald_vcs_core::client::{Merge, Remote, Repository, SecretFile, WorkspaceChange};
 use skald_vcs_core::Settings;
 use std::{path::PathBuf, time::Duration};
 
@@ -32,6 +32,9 @@ enum Command {
     /// Choose which paths are present in this working copy.
     #[command(subcommand)]
     Workspace(WorkspaceCommand),
+    /// Manage repository secrets, which are stored outside the commit graph.
+    #[command(subcommand)]
+    Secrets(SecretsCommand),
     Status {
         #[arg(long)]
         refresh: bool,
@@ -165,6 +168,37 @@ enum RemoteCommand {
 }
 
 #[derive(Subcommand)]
+enum SecretsCommand {
+    /// List protected paths with their state and size.
+    List,
+    /// Protect files or directories and publish the change.
+    Protect {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Stop protecting files or directories. Forget their contents first.
+    Unprotect {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Delete one secret from the repository and from this working copy.
+    Forget { path: String },
+    /// Synchronize secrets without changing references.
+    Sync {
+        #[arg(default_value = "origin")]
+        remote: String,
+    },
+    /// Settle a conflicting secret by choosing one side outright.
+    Resolve {
+        path: String,
+        #[arg(long)]
+        keep_local: bool,
+        #[arg(long, conflicts_with = "keep_local")]
+        keep_remote: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum WorkspaceCommand {
     /// Show the saved include and exclude rules.
     List,
@@ -224,6 +258,46 @@ fn workspace(repo: &Repository, command: WorkspaceCommand) -> Result<()> {
     for path in plan.remove {
         println!("- {path}");
     }
+    Ok(())
+}
+
+fn secrets(repo: &Repository, command: SecretsCommand) -> Result<()> {
+    let files = match command {
+        SecretsCommand::List => repo.secrets()?,
+        SecretsCommand::Protect { paths } => repo.protect(&paths, false, &token())?,
+        SecretsCommand::Unprotect { paths } => repo.protect(&paths, true, &token())?,
+        SecretsCommand::Forget { path } => {
+            repo.forget_secret(&path, &token())?;
+            repo.secrets()?
+        }
+        SecretsCommand::Sync { remote } => repo.sync_secrets(&remote, &token())?,
+        SecretsCommand::Resolve {
+            path,
+            keep_local,
+            keep_remote,
+        } => {
+            ensure!(
+                keep_local || keep_remote,
+                "choose --keep-local or --keep-remote"
+            );
+            repo.resolve_secret(&path, keep_local, &token())?;
+            repo.secrets()?
+        }
+    };
+    if files.is_empty() {
+        println!("No protected paths.");
+    }
+    report_secrets(&files)
+}
+
+fn report_secrets(files: &[SecretFile]) -> Result<()> {
+    for file in files {
+        println!("{:<12}{:>12}  {}", file.state, file.size, file.path);
+    }
+    ensure!(
+        !files.iter().any(|file| file.state == "conflict"),
+        "settle the conflicting secrets with skald secrets resolve"
+    );
     Ok(())
 }
 
@@ -300,6 +374,7 @@ fn run(command: Command) -> Result<()> {
     match command {
         Command::Init { .. } | Command::Clone { .. } => unreachable!(),
         Command::Workspace(action) => workspace(&repo, action)?,
+        Command::Secrets(action) => secrets(&repo, action)?,
         Command::Status { refresh } => {
             let status = repo.status_with_refresh(refresh)?;
             println!(
@@ -309,17 +384,26 @@ fn run(command: Command) -> Result<()> {
                     status.revision.map(|r| r.to_string()).unwrap_or_default()
                 ))
             );
+            let pending: Vec<_> = status
+                .secrets
+                .iter()
+                .filter(|(_, state)| **state != "synced")
+                .collect();
             let clean = status.staged.is_empty()
                 && status.unstaged.is_empty()
-                && status.conflicts.is_empty();
+                && status.conflicts.is_empty()
+                && pending.is_empty();
             for (path, kind) in status.staged {
                 println!("staged   {kind:8} {path}");
             }
             for (path, kind) in status.unstaged {
                 println!("working  {kind:8} {path}");
             }
-            for path in status.conflicts {
+            for path in &status.conflicts {
                 println!("conflict {path}");
+            }
+            for (path, state) in pending {
+                println!("secret   {state:8} {path}");
             }
             if clean {
                 println!("Working copy is clean.");

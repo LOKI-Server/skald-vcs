@@ -3,11 +3,17 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Id, Kind, Settings, Store, VERSION, atomic_json, disk_lock, now,
     protocol::{Lock, MAX_NEGOTIATION, MAX_REFS, Refs, Update},
-    reference, valid_path,
+    read_bounded, reference,
+    secrets::{
+        Key, MAX_SECRET, MAX_SECRETS, SECRETS_FILE, SECRETS_VERSION, SecretIndex, SecretRecord,
+        SecretRules, WrappedKey, blob_name, open, payload_context, seal, unwrap_key, wrap_key,
+    },
+    sync_directory, valid_path,
 };
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -189,8 +195,12 @@ impl Hosted {
                     "reference update must fast-forward"
                 );
             }
-            self.store
-                .validate_history(target, &old.into_iter().collect::<HashSet<_>>())?;
+            let trusted = old.into_iter().collect::<HashSet<_>>();
+            self.store.validate_history(target, &trusted)?;
+            if self.has_secrets() {
+                self.store
+                    .reject_protected([target], &trusted, &self.index()?.rules()?)?;
+            }
             refs.insert(name.into(), target);
         } else {
             ensure!(
@@ -280,18 +290,353 @@ impl Hosted {
     }
 
     pub fn entry(&self, revision: Id, path: &str) -> Result<crate::Entry> {
-        valid_path(path)?;
-        let mut entry = crate::Entry {
-            id: self.store.revision(revision)?.root,
-            executable: false,
-        };
-        for name in path.split('/') {
-            entry = *self
-                .store
-                .tree(entry.id)?
-                .get(name)
-                .context("path does not exist")?;
+        self.store
+            .locate(self.store.revision(revision)?.root, path)?
+            .context("path does not exist")
+    }
+}
+
+/// Repository secrets. The contents are sealed at rest under a per-repository
+/// data key, while the index keeps only paths, sizes and generations so a host
+/// can enforce policy and report usage without holding any key.
+impl Hosted {
+    fn secret_store(&self) -> PathBuf {
+        self.root.join("secrets")
+    }
+
+    /// Whether this repository has a secret store. A repository without one
+    /// behaves exactly as it did before secrets existed.
+    pub fn has_secrets(&self) -> bool {
+        self.secret_store().join("key.json").is_file()
+    }
+
+    fn index(&self) -> Result<SecretIndex> {
+        read_index(&self.secret_store())
+    }
+
+    /// The secret index. Readable without a key.
+    pub fn secret_index(&self) -> Result<SecretIndex> {
+        self.index()
+    }
+
+    /// The protected paths. Readable without a key, so reference updates and
+    /// dashboards can enforce and display them.
+    pub fn secret_rules(&self) -> Result<SecretRules> {
+        self.index()?.rules()
+    }
+
+    /// Total plaintext bytes held as secrets, for quota accounting.
+    pub fn secret_bytes(&self) -> Result<u64> {
+        Ok(self.index()?.bytes())
+    }
+
+    /// Give this repository a secret store with a fresh random data key, wrapped
+    /// under the host's key.
+    pub fn create_secrets(&self, wrapping: &Key) -> Result<Secrets> {
+        let _lock = disk_lock(&self.root.join("writer.lock"))?;
+        let store = self.secret_store();
+        ensure!(
+            !store.join("key.json").exists(),
+            "this repository already stores secrets"
+        );
+        fs::create_dir_all(store.join("data"))?;
+        let data = Key::random();
+        self.install(&data, wrapping)?;
+        Ok(Secrets {
+            root: self.root.clone(),
+            data,
+        })
+    }
+
+    fn install(&self, data: &Key, wrapping: &Key) -> Result<()> {
+        let store = self.secret_store();
+        if !store.join("index.json").is_file() {
+            atomic_json(&store.join("index.json"), &SecretIndex::default())?;
         }
-        Ok(entry)
+        atomic_json(
+            &store.join("key.json"),
+            &WrappedKey {
+                version: SECRETS_VERSION,
+                wrapped: wrap_key(wrapping, data)?,
+            },
+        )
+    }
+
+    /// Open the secret store with the host's wrapping key.
+    pub fn secrets(&self, wrapping: &Key) -> Result<Secrets> {
+        Ok(Secrets {
+            root: self.root.clone(),
+            data: self.data_key(wrapping)?,
+        })
+    }
+
+    fn data_key(&self, wrapping: &Key) -> Result<Key> {
+        let file = fs::File::open(self.secret_store().join("key.json"))
+            .context("this repository stores no secrets")?;
+        let wrapped: WrappedKey = serde_json::from_reader(file)?;
+        ensure!(
+            wrapped.version == SECRETS_VERSION,
+            "unsupported secret key version"
+        );
+        unwrap_key(wrapping, &wrapped.wrapped)
+    }
+
+    /// Seal this repository's data key under a separate export key, so one
+    /// repository can move to another server without its host's other keys.
+    pub fn export_secret_key(&self, wrapping: &Key, export: &Key) -> Result<String> {
+        wrap_key(export, &self.data_key(wrapping)?)
+    }
+
+    /// Accept an exported data key and re-wrap it under this host's key.
+    pub fn import_secret_key(&self, sealed: &str, export: &Key, wrapping: &Key) -> Result<()> {
+        let _lock = disk_lock(&self.root.join("writer.lock"))?;
+        let store = self.secret_store();
+        ensure!(
+            !store.join("key.json").exists(),
+            "this repository already stores secrets"
+        );
+        let data = unwrap_key(export, sealed)?;
+        fs::create_dir_all(store.join("data"))?;
+        self.install(&data, wrapping)
+    }
+
+    /// Replace the protected paths. Changing them needs no key, so a host can
+    /// expose it to secret access without holding any secret contents. A path
+    /// that still stores a secret cannot be unprotected, and a path that an
+    /// advertised reference already tracks cannot be protected.
+    pub fn set_secret_rules(&self, expected: u64, rules: &SecretRules) -> Result<u64> {
+        let _lock = disk_lock(&self.root.join("writer.lock"))?;
+        let mut index = self.index()?;
+        if index.rules_generation != expected {
+            return Err(Conflict.into());
+        }
+        let text = rules.text();
+        if text == index.rules {
+            return Ok(index.rules_generation);
+        }
+        for path in index.entries.keys() {
+            ensure!(
+                rules.protects(path),
+                "{path} still holds a secret; forget it before unprotecting it"
+            );
+        }
+        for id in self.roots()? {
+            let root = self.store.revision(id)?.root;
+            for rule in rules.paths() {
+                ensure!(
+                    self.store.locate(root, rule)?.is_none(),
+                    "{rule} is already tracked content; remove and commit it before protecting it"
+                );
+            }
+        }
+        index.rules = text;
+        index.rules_generation += 1;
+        atomic_json(&self.secret_store().join("index.json"), &index)?;
+        Ok(index.rules_generation)
+    }
+
+    /// Replace the wrapping key, as when a host rotates its own key material.
+    pub fn rewrap_secrets(&self, old: &Key, new: &Key) -> Result<()> {
+        let _lock = disk_lock(&self.root.join("writer.lock"))?;
+        let data = self.data_key(old)?;
+        self.install(&data, new)
+    }
+}
+
+/// Read the secret index, or an empty one when the store has never been written.
+fn read_index(store: &Path) -> Result<SecretIndex> {
+    match fs::File::open(store.join("index.json")) {
+        Ok(file) => {
+            let index: SecretIndex = serde_json::from_reader(file)?;
+            ensure!(
+                index.version == SECRETS_VERSION,
+                "unsupported secret store version"
+            );
+            Ok(index)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SecretIndex::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Clone)]
+pub struct Secrets {
+    root: PathBuf,
+    data: Key,
+}
+
+impl Secrets {
+    fn store(&self) -> PathBuf {
+        self.root.join("secrets")
+    }
+
+    fn blob(&self, name: &str) -> PathBuf {
+        self.store().join("data").join(&name[..3]).join(&name[3..])
+    }
+
+    fn index(&self) -> Result<SecretIndex> {
+        read_index(&self.store())
+    }
+
+    fn save(&self, index: &SecretIndex) -> Result<()> {
+        atomic_json(&self.store().join("index.json"), index)
+    }
+
+    pub fn list(&self) -> Result<SecretIndex> {
+        self.index()
+    }
+
+    /// The plaintext of one secret. Only ever called for an authorized reader.
+    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
+        valid_path(path)?;
+        let index = self.index()?;
+        let record = index.entries.get(path).context("unknown secret")?;
+        let sealed = read_bounded(
+            fs::File::open(self.blob(&record.blob))
+                .with_context(|| format!("missing secret payload for {path}"))?,
+            MAX_SECRET + 64,
+        )?;
+        let plain = open(
+            &self.data,
+            &payload_context(path, record.generation),
+            &sealed,
+        )?;
+        ensure!(
+            plain.len() as u64 == record.size,
+            "stored secret size mismatch"
+        );
+        Ok(plain)
+    }
+
+    /// Store a new version of one secret. `expected` is the generation the
+    /// writer last saw, or None for a secret that does not exist yet, so a
+    /// competing change is refused instead of silently overwritten. Quota
+    /// reservation runs inside the writer lock before the payload is written.
+    pub fn write(
+        &self,
+        path: &str,
+        expected: Option<u64>,
+        plaintext: &[u8],
+        author: &str,
+        reserve: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<SecretRecord> {
+        valid_path(path)?;
+        ensure!(
+            path != SECRETS_FILE,
+            "change {SECRETS_FILE} through the secret rules instead"
+        );
+        ensure!(
+            plaintext.len() <= MAX_SECRET,
+            "secret exceeds its size limit"
+        );
+        ensure!(
+            !author.trim().is_empty()
+                && author.len() <= 256
+                && !author.chars().any(char::is_control),
+            "invalid secret author"
+        );
+        let _lock = disk_lock(&self.root.join("writer.lock"))?;
+        let mut index = self.index()?;
+        ensure!(
+            index.rules()?.protects(path),
+            "{path} is not a protected path"
+        );
+        let previous = index.entries.get(path).cloned();
+        if previous.as_ref().map(|record| record.generation) != expected {
+            return Err(Conflict.into());
+        }
+        ensure!(
+            previous.is_some() || index.entries.len() < MAX_SECRETS,
+            "secret limit reached"
+        );
+        let generation = index.generation + 1;
+        reserve(plaintext.len() as u64)?;
+        let name = blob_name();
+        let sealed = seal(&self.data, &payload_context(path, generation), plaintext)?;
+        self.publish(&name, &sealed)?;
+        let record = SecretRecord {
+            blob: name,
+            size: plaintext.len() as u64,
+            generation,
+            modified: now(),
+            author: author.into(),
+        };
+        index.generation = generation;
+        index.entries.insert(path.into(), record.clone());
+        self.save(&index)?;
+        if let Some(previous) = previous {
+            let _ = fs::remove_file(self.blob(&previous.blob));
+        }
+        Ok(record)
+    }
+
+    /// Remove one secret from the repository.
+    pub fn remove(&self, path: &str, expected: u64) -> Result<()> {
+        valid_path(path)?;
+        let _lock = disk_lock(&self.root.join("writer.lock"))?;
+        let mut index = self.index()?;
+        let record = index.entries.get(path).context("unknown secret")?.clone();
+        if record.generation != expected {
+            return Err(Conflict.into());
+        }
+        index.generation += 1;
+        index.entries.remove(path);
+        self.save(&index)?;
+        let _ = fs::remove_file(self.blob(&record.blob));
+        Ok(())
+    }
+
+    /// Delete sealed payloads the index no longer references.
+    pub fn collect(&self) -> Result<usize> {
+        let _lock = disk_lock(&self.root.join("writer.lock"))?;
+        let live: HashSet<_> = self
+            .index()?
+            .entries
+            .into_values()
+            .map(|record| record.blob)
+            .collect();
+        let data = self.store().join("data");
+        let mut removed = 0;
+        let shards = match fs::read_dir(&data) {
+            Ok(shards) => shards,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        for shard in shards {
+            let shard = shard?;
+            let prefix = shard.file_name();
+            let Some(prefix) = prefix.to_str().filter(|name| name.len() == 3) else {
+                continue;
+            };
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let entry = entry?;
+                if let Some(rest) = entry.file_name().to_str()
+                    && entry.file_type()?.is_file()
+                    && !live.contains(&format!("{prefix}{rest}"))
+                {
+                    fs::remove_file(entry.path())?;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    fn publish(&self, name: &str, sealed: &[u8]) -> Result<()> {
+        let path = self.blob(name);
+        let parent = path.parent().context("missing secret shard")?;
+        match fs::create_dir(parent) {
+            Ok(()) => sync_directory(&self.store().join("data"))?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(sealed)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path)?;
+        sync_directory(parent)
     }
 }

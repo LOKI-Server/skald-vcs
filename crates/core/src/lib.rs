@@ -743,6 +743,56 @@ impl Store {
         Ok(false)
     }
 
+    /// Resolve one root-relative path inside a tree, or None when it is absent.
+    pub fn locate(&self, root: Id, path: &str) -> Result<Option<Entry>> {
+        valid_path(path)?;
+        let mut entry = Entry {
+            id: root,
+            executable: false,
+        };
+        for name in path.split('/') {
+            if entry.id.kind() != Kind::Tree {
+                return Ok(None);
+            }
+            match self.tree(entry.id)?.get(name) {
+                Some(found) => entry = *found,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(entry))
+    }
+
+    /// Refuse history that stores tracked content at a protected path. Secret
+    /// contents live outside the commit graph, so the two namespaces stay
+    /// disjoint and no revision can shadow or replace a secret.
+    pub fn reject_protected(
+        &self,
+        roots: impl IntoIterator<Item = Id>,
+        trusted: &HashSet<Id>,
+        rules: &crate::secrets::SecretRules,
+    ) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut checked = HashSet::new();
+        let mut pending: Vec<Id> = roots.into_iter().collect();
+        while let Some(id) = pending.pop() {
+            if trusted.contains(&id) || !seen.insert(id) {
+                continue;
+            }
+            ensure!(seen.len() <= MAX_GRAPH, "history exceeds traversal limit");
+            let revision = self.revision(id)?;
+            if checked.insert(revision.root) {
+                for rule in rules.paths().chain([crate::secrets::SECRETS_FILE]) {
+                    ensure!(
+                        self.locate(revision.root, rule)?.is_none(),
+                        "{rule} is a protected path; unprotect it before committing a file there"
+                    );
+                }
+            }
+            pending.extend(revision.parents);
+        }
+        Ok(())
+    }
+
     // Validate each new tree's expanded size, depth and path length without
     // enumerating repeated directory instances or expanding a snapshot.
     pub fn validate_history(&self, head: Id, trusted: &HashSet<Id>) -> Result<()> {
@@ -885,11 +935,12 @@ const GEAR: [u64; 256] = {
     }
     table
 };
-pub mod protocol;
-mod storage;
-pub mod text;
 #[cfg(feature = "client")]
 pub mod client;
+pub mod protocol;
+pub mod secrets;
 #[cfg(feature = "server")]
 pub mod server;
+mod storage;
+pub mod text;
 pub use storage::{Filesystem, ObjectStorage};

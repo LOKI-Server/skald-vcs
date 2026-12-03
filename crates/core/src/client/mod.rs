@@ -1,10 +1,14 @@
 mod network;
+mod secrets;
 mod workspace;
 use anyhow::{Context, Result, bail, ensure};
 use ignore::gitignore::GitignoreBuilder;
 pub use network::Remote;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
+pub use secrets::SecretFile;
+use secrets::{SecretState, SecretView};
+use crate::secrets::SecretRules;
 use crate::text::{file_text, unified_patch};
 use crate::{
     Entry, Id, Kind, Revision, Settings, Snapshot, Store, atomic_json, canonical, disk_lock, now,
@@ -18,6 +22,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 pub use workspace::{WorkspaceChange, WorkspaceFile, WorkspacePlan, WorkspaceSelection};
+/// Whether a synchronization may publish local secret changes as well as take
+/// the remote's. Fetch and pull only take; push also publishes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Direction {
+    Down,
+    Both,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Head {
     Branch(String),
@@ -35,6 +46,11 @@ struct State {
     fetched: BTreeMap<String, BTreeMap<String, Id>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sparse: Option<WorkspaceSelection>,
+    /// The protected paths this working copy last agreed with its remote.
+    #[serde(default, skip_serializing_if = "SecretView::is_empty")]
+    secret_view: SecretView,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    secrets: BTreeMap<String, SecretState>,
     merge_parent: Option<Id>,
     conflicts: BTreeSet<String>,
 }
@@ -68,6 +84,8 @@ pub struct Status {
     pub staged: BTreeMap<String, &'static str>,
     pub unstaged: BTreeMap<String, &'static str>,
     pub conflicts: BTreeSet<String>,
+    /// Protected paths and their state against the last synchronization.
+    pub secrets: BTreeMap<String, &'static str>,
 }
 #[derive(Debug, Serialize)]
 pub struct Difference {
@@ -145,6 +163,8 @@ impl Repository {
                 remotes: BTreeMap::new(),
                 fetched: BTreeMap::new(),
                 sparse: None,
+                secret_view: SecretView::default(),
+                secrets: BTreeMap::new(),
                 merge_parent: None,
                 conflicts: BTreeSet::new(),
             },
@@ -222,6 +242,13 @@ impl Repository {
         self.with_state(|state, store| {
             let mut tracked = store.snapshot(state.tip())?;
             tracked.extend(state.index.clone());
+            let rules = state.secret_rules()?;
+            for path in paths {
+                ensure!(
+                    path == "." || !rules.protects(path),
+                    "{path} is a protected path; its contents are a repository secret"
+                );
+            }
             if let Some(view) = &state.sparse {
                 for path in paths {
                     ensure!(
@@ -230,7 +257,7 @@ impl Repository {
                     );
                 }
             }
-            let files = self.scan(&tracked, paths, state.sparse.as_ref(), true)?;
+            let files = self.scan(&tracked, paths, state.sparse.as_ref(), &rules, true)?;
             let view = state.sparse.as_ref();
             state.index.retain(|p, _| {
                 !view.is_none_or(|view| view.includes(p))
@@ -325,6 +352,7 @@ impl Repository {
         tracked: &Snapshot,
         selections: &[String],
         view: Option<&WorkspaceSelection>,
+        secrets: &SecretRules,
         respect_ignore: bool,
     ) -> Result<BTreeMap<String, fs::Metadata>> {
         let mut ignore = GitignoreBuilder::new(&self.root);
@@ -369,6 +397,11 @@ impl Repository {
                 continue;
             }
             let name = portable(relative)?;
+            // Secret contents are not tracked content. Skipping them here keeps
+            // them out of staging, status, diffs and every checkout decision.
+            if secrets.protects(&name) {
+                continue;
+            }
             if view.is_some_and(|view| !view.may_include(&name)) {
                 continue;
             }
@@ -408,7 +441,13 @@ impl Repository {
         let base = store.snapshot(state.tip())?;
         let mut tracked = base.clone();
         tracked.extend(state.index.clone());
-        let files = self.scan(&tracked, &[".".into()], state.sparse.as_ref(), true)?;
+        let files = self.scan(
+            &tracked,
+            &[".".into()],
+            state.sparse.as_ref(),
+            &state.secret_rules()?,
+            true,
+        )?;
         let cache: StatusCache = if refresh {
             BTreeMap::new()
         } else {
@@ -459,6 +498,11 @@ impl Repository {
             staged: changes(&base, &state.index),
             unstaged,
             conflicts: state.conflicts.clone(),
+            secrets: self
+                .secret_status(state)?
+                .into_iter()
+                .map(|file| (file.path, file.state))
+                .collect(),
         })
     }
     fn matches(
@@ -701,7 +745,12 @@ impl Repository {
         journal.new.retain(|p, _| changed.contains(p));
         store.write_snapshot(&journal.state.index)?;
         store.write_snapshot(&journal.new)?;
+        let rules = journal.state.secret_rules()?;
         for path in &changed {
+            ensure!(
+                !rules.protects(path),
+                "{path} is a protected path; its contents are a repository secret"
+            );
             let target = self.safe_path(path)?;
             if let Some(metadata) = safe_metadata(&target)? {
                 if !overwrite {
@@ -712,7 +761,7 @@ impl Repository {
                         );
                     } else if metadata.is_dir() {
                         for (file, _) in
-                            self.scan(&journal.old, std::slice::from_ref(path), None, true)?
+                            self.scan(&journal.old, std::slice::from_ref(path), None, &rules, true)?
                         {
                             ensure!(
                                 journal.old.contains_key(&file),
@@ -842,9 +891,13 @@ impl Repository {
             } else {
                 base = state.project(base);
                 let mut target = Snapshot::new();
-                for (path, metadata) in
-                    self.scan(&state.index, &[".".into()], state.sparse.as_ref(), true)?
-                {
+                for (path, metadata) in self.scan(
+                    &state.index,
+                    &[".".into()],
+                    state.sparse.as_ref(),
+                    &state.secret_rules()?,
+                    true,
+                )? {
                     let entry = match state.index.get(&path) {
                         Some(entry) if self.matches(store, &path, &metadata, *entry)? => *entry,
                         _ => self.capture(store, &path, &metadata)?,
